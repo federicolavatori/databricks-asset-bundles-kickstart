@@ -1,7 +1,7 @@
 [project]
 name = "dab_sample_project"
 version = "0.0.1"
-authors = [{ name = "federico.lavatori@gmail.com" }]
+authors = [{ name = "federico.lavatori" }]
 requires-python = ">=3.10,<3.13"
 dependencies = [
     # Any dependencies for jobs and pipelines in this project can be added here
