@@ -1,0 +1,193 @@
+# Azure DevOps Pipeline for Databricks Bundle Deployment
+# This pipeline deploys the databricks-asset-bundles-kickstart Databricks bundle to the 'acc' and 'prod' environment
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+    - feature/*
+  paths:
+    exclude:
+    - README.md
+    - scripts/*
+    - .gitignore
+
+pr:
+  branches:
+    include:
+    - main
+  paths:
+    exclude:
+    - README.md
+    - scripts/*
+    - .gitignore
+
+variables:
+  # Python configuration
+  - name: pythonVersion
+    value: '3.12'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: 'Build'
+  displayName: 'Test and Build'
+  jobs:
+  - job: 'TestBuild'
+    displayName: 'Test Python Package and Build'
+    steps:
+    
+    - task: UsePythonVersion@0
+      displayName: 'Use Python $(pythonVersion)'
+      inputs:
+        versionSpec: '$(pythonVersion)'
+        architecture: 'x64'
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install uv
+        uv sync --dev
+      displayName: 'Install dependencies with uv'
+
+    - script: |
+        uv run pytest tests/ -v --junitxml=test-results.xml
+      displayName: 'Run tests'
+
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      condition: always()
+      inputs:
+        testResultsFiles: 'test-results.xml'
+        testRunTitle: 'Python Tests'
+
+    - script: |
+        uv build --wheel
+      displayName: 'Build Python wheel'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish build artifacts'
+      inputs:
+        targetPath: 'dist'
+        artifact: 'python-wheel'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish bundle artifacts'
+      inputs:
+        targetPath: '.'
+        artifact: 'databricks-bundle'
+
+- stage: 'DeployAcceptance'
+  displayName: 'Deploy to Acceptance'
+  dependsOn: 'Build'
+  condition: and(succeeded(), or(in(variables['Build.SourceBranch'], 'refs/heads/main', 'refs/heads/develop'), startsWith(variables['Build.SourceBranch'], 'refs/heads/feature/')))
+  variables:
+    - group: 'AcceptanceEnvironment'
+  jobs:
+  - deployment: 'DeployToDatabricks'
+    displayName: 'Deploy Bundle to ACC Environment'
+    environment: 'databricks-acc'
+    workspace:
+      clean: all
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: 'databricks-bundle'
+            displayName: 'Download bundle artifacts'
+
+          - script: |
+              pip install uv
+              curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sudo sh
+              databricks --version
+            displayName: 'Install tools'
+
+          - script: |
+              # Set up Python environment for bundle building
+              cd $(Pipeline.Workspace)/databricks-bundle
+              uv sync --dev
+              # Fix permissions if needed
+              chmod -R 755 .venv/ || true
+            displayName: 'Setup Python environment for bundle'
+
+          - script: |
+              echo "[azure-sp]" > ~/.databrickscfg
+              echo "host = $(DATABRICKS_HOST)" >> ~/.databrickscfg
+              echo "client_id = $(DATABRICKS_CLIENT_ID)" >> ~/.databrickscfg
+              echo "client_secret = $(DATABRICKS_CLIENT_SECRET)" >> ~/.databrickscfg
+            displayName: 'Setup M2M Profile for CLI Auth'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks auth profiles
+            displayName: 'Validate databricks cli auth for acc environment'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks bundle validate --target acc --profile azure-sp --debug
+            displayName: 'Validate Databricks Bundle'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks bundle deploy --target acc --profile azure-sp
+            displayName: 'Deploy Databricks Bundle'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+- stage: 'DeployProduction'
+  displayName: 'Deploy to Production'
+  dependsOn: 'DeployAcceptance'
+  condition: succeeded()
+  variables:
+    - group: 'ProductionEnvironment'
+  jobs:
+  - deployment: 'DeployToDatabricksProd'
+    displayName: 'Deploy Bundle to PROD Environment'
+    environment: 'databricks-prod'
+    workspace:
+      clean: all
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: 'databricks-bundle'
+            displayName: 'Download bundle artifacts'
+
+          - script: |
+              pip install uv
+              curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sudo sh
+              databricks --version
+            displayName: 'Install tools'
+
+          - script: |
+              # Set up Python environment for bundle building
+              cd $(Pipeline.Workspace)/databricks-bundle
+              uv sync --dev
+              # Fix permissions if needed
+              chmod -R 755 .venv/ || true
+            displayName: 'Setup Python environment for bundle'
+
+          - script: |
+              echo "[azure-sp]" > ~/.databrickscfg
+              echo "host = $(DATABRICKS_HOST)" >> ~/.databrickscfg
+              echo "client_id = $(DATABRICKS_CLIENT_ID)" >> ~/.databrickscfg
+              echo "client_secret = $(DATABRICKS_CLIENT_SECRET)" >> ~/.databrickscfg
+            displayName: 'Setup M2M Profile for CLI Auth'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks auth profiles
+            displayName: 'Validate databricks cli auth for prod environment'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks bundle validate --target prod --profile azure-sp
+            displayName: 'Validate Databricks Bundle for Production'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
+
+          - script: |
+              databricks bundle deploy --target prod --profile azure-sp
+            displayName: 'Deploy Databricks Bundle to Production'
+            workingDirectory: '$(Pipeline.Workspace)/databricks-bundle/'
